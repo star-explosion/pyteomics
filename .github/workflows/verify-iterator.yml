@@ -1,0 +1,144 @@
+name: Compare iterator ordering, time and peak allocations
+on:
+  push:
+    branches: ['verify/iterator-8887a0e']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11','3.13']
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: pyteomics_test
+        options: >-
+          --health-cmd "pg_isready -U postgres -d pyteomics_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 127.0.0.1:5432:5432
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: levitsky/pyteomics
+          ref: 8887a0e0003640a0dc7793e6f5374ccbe32e8459
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify trial merge
+        run: |
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = 8887a0e0003640a0dc7793e6f5374ccbe32e8459
+          test "$(git rev-parse HEAD^1)" = 561d3bad9ae9adc82bfa4ddb938d402b8826359a
+          test "$(git rev-parse HEAD^2)" = c96b182614c430bdb46fe7c94a1e8bb81349f067
+          git diff --check HEAD^1 HEAD
+          git diff --stat HEAD^1 HEAD
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install package
+        run: |
+          python -m pip install -U pip
+          python -m pip install numpy
+          python -m pip install .
+      - name: Compare against master under the same interpreter
+        run: |
+          python -I -u - <<'PY'
+          import ast, itertools, re, platform, subprocess, timeit, tracemalloc, gc, statistics
+          from pathlib import Path
+          from pyteomics import parser
+          src='pyteomics/parser.py'
+          print('ENV',platform.python_version(),parser.__file__)
+          assert Path(parser.__file__).read_bytes()==Path(src).read_bytes()
+          oldsrc=subprocess.check_output(['git','show','HEAD^1:'+src],text=True)
+          old=next(fn for fn in ast.parse(oldsrc).body if isinstance(fn,ast.FunctionDef) and fn.name=='icleave')
+          ns=vars(parser).copy()
+          exec(compile(ast.Module(body=[old],type_ignores=[]),'master/parser.py','exec'),ns)
+          funcs=[ns['icleave'],parser.icleave]
+          def compare(s,kw):
+              x,y=(list(fn(s,**kw)) for fn in funcs)
+              assert x==y,(s,kw,x,y)
+          n=0
+          for length in range(7):
+              for chars in itertools.product('AB',repeat=length):
+                  text=''.join(chars)
+                  for rule,m,semi,exception,(lo,hi) in itertools.product(('A','(?=B)','(?<=A)','A|(?<=A)','^|$',''),(0,1,4),(False,True),(None,'BA'),((None,None),(1,2),(2,4))):
+                      compare(text,dict(rule=rule,regex=True,missed_cleavages=m,semi=semi,exception=exception,min_length=lo,max_length=hi))
+                      n+=1
+          print('CONTROL',n,'ordered comparisons including repeated and terminal offsets')
+          for rule in ['[','(']:
+              for f in funcs:
+                  it=f('ABA',rule,regex=True)
+                  try: next(it)
+                  except re.error: pass
+                  else: raise AssertionError('expected regex error at first iteration')
+          print('CONTROL invalid patterns still raise on first iteration')
+          seqs=[''.join(chunk.splitlines()[1:]) for chunk in Path('tests/test.fasta').read_text().split('>') if chunk.strip()]
+          assert seqs and all(seqs)
+          for seq in seqs:
+              for m in [0,1,2]:
+                  compare(seq,dict(rule='trypsin',missed_cleavages=m))
+          print('CONTROL fixture records',len(seqs))
+          def measure(label,seq,mode,reps,**kw):
+              def run(fn):
+                  stream=fn(seq,**kw)
+                  if mode=='first':return next(stream,None)
+                  if mode=='collect':return list(stream)
+                  return sum(1 for _ in stream)
+              assert run(funcs[0])==run(funcs[1])
+              duration=[[],[]]
+              for r in range(8):
+                  for i in (r%2,1-r%2):
+                      duration[i].append(timeit.timeit(lambda:run(funcs[i]),number=reps)*1e6/reps)
+              peaks=[]
+              for f in funcs:
+                  samples=[]
+                  for _ in range(5):
+                      gc.collect()
+                      tracemalloc.start()
+                      result=run(f)
+                      samples.append(tracemalloc.get_traced_memory()[1])
+                      tracemalloc.stop()
+                      del result
+                  peaks.append(statistics.median(samples))
+              a,b=map(statistics.median,duration)
+              print('RESULT',label,mode,len(seq),'us',round(a,3),round(b,3),'ratio',round(a/b,3),'traced bytes',peaks)
+          measure('fixture',max(seqs,key=len),'collect',3000,rule='trypsin')
+          for length in [30,300,3000]:
+              seq='MPEPKTIDER'*length
+              measure('repeat',seq,'count',3000//length*3,rule='trypsin')
+          measure('repeat',seq,'first',20,rule='trypsin')
+          measure('repeat',seq,'collect',3,rule='trypsin')
+          measure('exceptions',seq,'count',3,rule='trypsin',exception='K')
+          measure('no matches','A'*30000,'count',15,rule='K',regex=True)
+          PY
+      - name: Install test dependencies
+        if: always()
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y libhdf5-serial-dev
+          python -m pip install -r test-requirements.txt
+      - name: Check parser and its callers
+        if: always()
+        working-directory: tests
+        run: python -m unittest test_parser test_electrochem test_achrom
+      - name: Test PostgreSQL loader
+        if: always()
+        working-directory: tests
+        env:
+          PYTEOMICS_TEST_POSTGRES_URL: postgresql+psycopg://postgres:postgres@localhost:5432/pyteomics_test
+        run: python -m unittest test_unimod.UnimodCompatibilityTests.test_live_postgresql_loader
+      - name: Run every test script as in upstream CI
+        if: always()
+        working-directory: tests
+        run: |
+          echo "INPUT $(find . -name 'test_*.py' | wc -l) scripts"
+          find . -name 'test_*.py' -print0 | xargs -0 -n1 python
